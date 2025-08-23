@@ -1,8 +1,30 @@
 import joblib
-import pandas as pd
 import numpy as np
 
-# Load the trained model and scaler
+# --- GPU/CPU Detection ---
+# We check the type of the saved model to decide which libraries to use.
+try:
+    model_check = joblib.load('models/fraud_detection_model.pkl')
+    if 'cuml' in str(type(model_check)):
+        import cudf
+        import cupy as cp
+        GPU_ENABLED = True
+        print("GPU mode: cuML model detected. Using RAPIDS for prediction.")
+    else:
+        import pandas as pd
+        GPU_ENABLED = False
+        print("CPU mode: Scikit-learn model detected. Using pandas for prediction.")
+    del model_check # Free up memory
+except FileNotFoundError:
+    print("Error: Model file not found. Please run 'pipeline.py' first.")
+    exit()
+except Exception as e:
+    print(f"An error occurred during library setup: {e}")
+    exit()
+# --- End of Detection ---
+
+
+# Load the trained model, scaler, and training columns
 try:
     model = joblib.load('models/fraud_detection_model.pkl')
     scaler = joblib.load('models/scaler.pkl')
@@ -12,7 +34,6 @@ except FileNotFoundError:
     exit()
 
 # Create a sample transaction (you can replace this with actual data)
-# This sample is based on the structure of the Kaggle dataset
 sample_transaction = {
     'V1': -1.359807, 'V2': -0.072781, 'V3': 2.536347, 'V4': 1.378155, 
     'V5': -0.338321, 'V6': 0.462388, 'V7': 0.239599, 'V8': 0.098698, 
@@ -24,18 +45,38 @@ sample_transaction = {
     'Amount': 149.62
 }
 
-# Convert to DataFrame
-transaction_df = pd.DataFrame([sample_transaction])
+# Convert to DataFrame (cudf or pandas based on availability)
+if GPU_ENABLED:
+    transaction_df = cudf.DataFrame([sample_transaction])
+else:
+    transaction_df = pd.DataFrame([sample_transaction])
 
 # Reorder columns to match the training data
 transaction_df = transaction_df[train_cols]
 
 # Scale the 'Amount'
-transaction_df['Amount'] = scaler.transform(transaction_df['Amount'].values.reshape(-1, 1))
+if GPU_ENABLED:
+    # cuML scaler expects a 2D cupy array and returns one
+    amount_reshaped = transaction_df['Amount'].to_cupy().reshape(-1, 1)
+    scaled_amount = scaler.transform(amount_reshaped)
+    transaction_df['Amount'] = scaled_amount.flatten()
+    # Convert the entire DataFrame to a cupy array for prediction
+    transaction_data = transaction_df.to_cupy()
+else:
+    # Scikit-learn scaler expects a 2D numpy array and returns one
+    amount_reshaped = transaction_df['Amount'].values.reshape(-1, 1)
+    scaled_amount = scaler.transform(amount_reshaped)
+    transaction_df['Amount'] = scaled_amount.flatten()
+    transaction_data = transaction_df
 
 # Make a prediction
-prediction = model.predict(transaction_df)
-prediction_proba = model.predict_proba(transaction_df)
+prediction = model.predict(transaction_data)
+prediction_proba = model.predict_proba(transaction_data)
+
+# Convert prediction to a numpy array for consistent handling
+if GPU_ENABLED:
+    prediction = prediction.get() # .get() moves cupy array to host (numpy)
+    prediction_proba = prediction_proba.get()
 
 # Output the prediction
 if prediction[0] == 1:
